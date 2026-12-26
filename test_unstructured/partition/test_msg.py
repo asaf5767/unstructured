@@ -290,6 +290,15 @@ def test_partition_msg_element_metadata_has_languages():
     assert elements[0].metadata.languages == ["eng"]
 
 
+def test_partition_msg_does_not_detect_languages_of_attachments_when_detection_is_disabled():
+    elements = partition_msg(
+        example_doc_path("fake-email-attachment.msg"), languages=[""], process_attachments=True
+    )
+
+    assert any(e.metadata.attached_to_filename for e in elements)
+    assert all(e.metadata.languages is None for e in elements)
+
+
 def test_partition_msg_respects_languages_arg():
     filename = "example-docs/fake-email.msg"
     elements = partition_msg(filename=filename, languages=["deu"])
@@ -471,11 +480,7 @@ class DescribeMsgPartitionerOptions:
         assert m.cc_recipient == ["steve@unstructured.io"]
         assert m.email_message_id == "14DDEF33-2BA7-4CDD-A4D8-E7C5873B37F2@gmail.com"
         assert m.sent_from == ['"John" <johnjennings702@gmail.com>']
-        assert m.sent_to == [
-            "john-ctr@unstructured.io",
-            "steve@unstructured.io",
-            "hello@unstructured.io",
-        ]
+        assert m.sent_to == ["john-ctr@unstructured.io"]
         assert m.subject == "Fake email with cc and bcc recipients"
 
     def it_reads_the_cc_bcc_and_message_id_headers_whatever_their_case(
@@ -510,6 +515,28 @@ class DescribeMsgPartitionerOptions:
             "steve@example.com",
         ]
         assert m.bcc_recipient == ["hello@example.com", '"Poe, Ed" <ed@example.com>']
+
+    def it_reads_grouped_and_empty_cc_and_bcc_headers(
+        self, opts_args: dict[str, Any], Message_message_headers_: Mock
+    ):
+        """Group members reach CC metadata, and a comment-only BCC group is absent."""
+        Message_message_headers_.return_value = {
+            "Cc": (
+                "Team: alice@example.com (desk); (team), bob@example.com, carol@[IPv6:2001:db8::1]"
+            ),
+            "Bcc": "undisclosed-recipients: (hidden);",
+        }
+        opts_args["file_path"] = example_doc_path("fake-email.msg")
+        opts = MsgPartitionerOptions(**opts_args)
+
+        metadata = opts.extra_msg_metadata
+
+        assert metadata.cc_recipient == [
+            "alice@example.com (desk)",
+            "bob@example.com",
+            "carol@[IPv6:2001:db8::1]",
+        ]
+        assert metadata.bcc_recipient is None
 
     def it_keeps_a_quote_inside_an_address_comment_from_merging_recipients(
         self, opts_args: dict[str, Any]
@@ -709,6 +736,54 @@ class DescribeMsgPartitionerOptions:
         (
             "a@example.com, b@example.com (unterminated, c@example.com",
             ["a@example.com", "b@example.com (unterminated, c@example.com"],
+        ),
+        ("undisclosed-recipients:;", []),
+        ("Team: a@example.com, b@example.com;", ["a@example.com", "b@example.com"]),
+        (
+            'Team: "Doe, John" <john@example.com>, Jane <jane@example.com>;',
+            ['"Doe, John" <john@example.com>', "Jane <jane@example.com>"],
+        ),
+        (
+            "Alice <a@example.com>, Team: b@example.com;",
+            ["Alice <a@example.com>", "b@example.com"],
+        ),
+        ("a@example.com,", ["a@example.com"]),
+        (
+            "Alice <a@example.com>, , Bob <b@example.com>",
+            ["Alice <a@example.com>", "Bob <b@example.com>"],
+        ),
+        ('"Team: Sales" <a@example.com>', ['"Team: Sales" <a@example.com>']),
+        ("a@example.com (note: hi), b@example.com", ["a@example.com (note: hi)", "b@example.com"]),
+        ("alice@[IPv6:2001:db8::1]", ["alice@[IPv6:2001:db8::1]"]),
+        ("Alice <alice@[IPv6:2001:db8::1]>", ["Alice <alice@[IPv6:2001:db8::1]>"]),
+        (
+            "alice@[IPv6:2001:db8::1], Team: bob@example.com;",
+            ["alice@[IPv6:2001:db8::1]", "bob@example.com"],
+        ),
+        (
+            "Team: alice@example.com; (team), bob@example.com",
+            ["alice@example.com", "bob@example.com"],
+        ),
+        ("Team: alice@example.com; (team)", ["alice@example.com"]),
+        ("undisclosed-recipients: (hidden);", []),
+        ("Team: alice@example.com (desk);", ["alice@example.com (desk)"]),
+        ("Team: (hidden), alice@example.com;", ["alice@example.com"]),
+        (
+            "Bob [ext <bob@example.com>, alice@example.com, carol@example.com",
+            ["Bob [ext <bob@example.com>", "alice@example.com", "carol@example.com"],
+        ),
+        ("a@[192.0.2.1, b@example.com", ["a@[192.0.2.1", "b@example.com"]),
+        (
+            "Bob [ext <bob@example.com>, Team: alice@example.com, carol@example.com;",
+            ["Bob [ext <bob@example.com>", "alice@example.com", "carol@example.com"],
+        ),
+        (
+            "a@[192.0.2.1, Team: b@example.com, c@example.com;",
+            ["a@[192.0.2.1", "b@example.com", "c@example.com"],
+        ),
+        (
+            "Bob [a, b] <bob@example.com>, alice@example.com",
+            ["Bob [a, b] <bob@example.com>", "alice@example.com"],
         ),
     ],
 )

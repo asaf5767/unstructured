@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import io
 import os
 import re
-import tempfile
 from functools import cached_property
 from typing import IO, Any, Iterator, Optional
 
 from oxmsg import Message
 from oxmsg.attachment import Attachment
+from oxmsg.domain.constants import PID_RECIPIENT_TYPE
 
 from unstructured.documents.elements import Element, ElementMetadata
 from unstructured.file_utils.model import FileType
@@ -15,6 +16,7 @@ from unstructured.logger import logger
 from unstructured.partition.common import EXPECTED_ATTACHMENT_ERRORS
 from unstructured.partition.common.metadata import (
     get_last_modified_date,
+    is_attachment_element,
     mark_as_attachment_element,
 )
 from unstructured.partition.html import partition_html
@@ -70,13 +72,38 @@ def _split_addresses(addresses: str) -> list[str]:
     quoted name or a comment, so `\\"` does not end the name and `\\)` does not end the comment.
     A quote inside a comment is plain text and a parenthesis inside a quoted name is plain text.
     Comments can nest. An unterminated quote or comment runs to the end of the value and leaves
-    the addresses before it unchanged. This is one forward pass over the value.
+    the addresses before it unchanged.
+
+    A group (`Team: a@example.com, b@example.com;`) contributes its members and not the group
+    name. The colon that opens the group and the semicolon that closes it are not part of those
+    members. A colon inside quotes, a comment, angle brackets, or a square-bracketed domain
+    literal (`alice@[IPv6:2001:db8::1]`) is not a group. An empty group such as
+    `undisclosed-recipients:;` contributes nothing, and so does a blank entry from a doubled or
+    trailing comma. A comment with no mailbox, such as the `(team)` after a group's semicolon or
+    the only contents of `undisclosed-recipients: (hidden);`, is not an address. A comment that
+    follows a mailbox, such as `alice@example.com (desk)`, stays with that mailbox. An unclosed
+    `[` does not hide the next address: a comma or group end still separates recipients when the
+    bracket does not close before the next mailbox. A closed domain literal is left intact. This
+    is one forward pass over the value, with a short lookahead only for an unclosed bracket.
     """
     parts: list[str] = []
     start = 0
     in_quotes = False
+    in_angles = False
+    in_domain = False
+    in_group = False
     comment_depth = 0
     escaped = False
+
+    def take(end: int) -> None:
+        nonlocal start, in_domain
+        part = addresses[start:end].strip().strip(",")
+        if part and not _is_comment_only(part):
+            parts.append(part)
+        start = end + 1
+        # A comma is not legal inside a domain literal; the next address starts outside one.
+        in_domain = False
+
     for i, ch in enumerate(addresses):
         if escaped:
             escaped = False
@@ -92,11 +119,75 @@ def _split_addresses(addresses: str) -> list[str]:
             continue
         elif ch == '"':
             in_quotes = True
-        elif ch == ",":
-            parts.append(addresses[start:i].strip())
+        elif ch == "<":
+            in_angles = True
+        elif ch == ">" and in_angles:
+            in_angles = False
+        elif ch == "[":
+            in_domain = True
+        elif ch == "]" and in_domain:
+            in_domain = False
+        elif ch == ":" and not in_angles and not in_group and not in_domain:
+            # Group display-name is not an address. Members start after the colon.
+            in_group = True
             start = i + 1
-    parts.append(addresses[start:].strip())
+        elif (
+            ch == ";"
+            and in_group
+            and (not in_domain or not _bracket_closes_before_next_mailbox(addresses, i))
+        ):
+            take(i)
+            in_group = False
+        elif ch == "," and (not in_domain or not _bracket_closes_before_next_mailbox(addresses, i)):
+            take(i)
+    tail = addresses[start:].strip().strip(",")
+    if tail and not _is_comment_only(tail):
+        parts.append(tail)
     return parts
+
+
+def _bracket_closes_before_next_mailbox(addresses: str, index: int) -> bool:
+    """True when a `]` closes the open bracket before another mailbox starts.
+
+    A comma inside a closed domain literal stays inside that address. A comma after an unclosed
+    `[` is the next address boundary, because no `]` appears before the following `@`.
+    """
+    rest = addresses[index + 1 :]
+    close = rest.find("]")
+    if close == -1:
+        return False
+    at = rest.find("@")
+    return at == -1 or close < at
+
+
+def _is_comment_only(part: str) -> bool:
+    """True when `part` has no mailbox text outside a parenthesized comment.
+
+    `"(team)"` is only a comment. `alice@example.com (desk)` is a mailbox with a comment attached,
+    so it is kept whole by the caller. A quoted display name is mailbox text.
+    """
+    comment_depth = 0
+    escaped = False
+    for ch in part:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and comment_depth:
+            escaped = True
+            continue
+        if comment_depth:
+            if ch == "(":
+                comment_depth += 1
+            elif ch == ")":
+                comment_depth -= 1
+            continue
+        if ch == "(":
+            comment_depth += 1
+            continue
+        if ch.isspace() or ch == ",":
+            continue
+        return False
+    return True
 
 
 class MsgPartitionerOptions:
@@ -132,10 +223,28 @@ class MsgPartitionerOptions:
         # -- header names are case-insensitive; Outlook writes `CC:`, `BCC:` and `Message-ID:` --
         headers = {name.lower(): value for name, value in msg.message_headers.items()}
 
-        sent_from = _split_addresses(sender) if (sender := msg.sender) else None
-        sent_to = [r.email_address for r in msg.recipients] or None
-        bcc_recipient = _split_addresses(bcc) if (bcc := headers.get("bcc")) else None
-        cc_recipient = _split_addresses(cc) if (cc := headers.get("cc")) else None
+        # -- MSG recipient tables contain all three roles, not just To recipients. The low
+        # -- two bits hold the role, independently of flags such as MAPI_SUBMITTED. Preserve
+        # -- the previous To fallback for incomplete records missing the role property. --
+        recipient_addresses: dict[int, list[str]] = {1: [], 2: [], 3: []}
+        for recipient in msg.recipients:
+            recipient_type = recipient.properties.int_prop_value(PID_RECIPIENT_TYPE)
+            role = recipient_type & 3 if recipient_type is not None else 1
+            if role in recipient_addresses and (address := recipient.email_address):
+                recipient_addresses[role].append(address)
+
+        sent_from = (_split_addresses(sender) or None) if (sender := msg.sender) else None
+        sent_to = recipient_addresses[1] or None
+        bcc_recipient = (
+            (_split_addresses(bcc) or None)
+            if (bcc := headers.get("bcc"))
+            else recipient_addresses[3] or None
+        )
+        cc_recipient = (
+            (_split_addresses(cc) or None)
+            if (cc := headers.get("cc"))
+            else recipient_addresses[2] or None
+        )
         if email_message_id := headers.get("message-id"):
             email_message_id = re.sub(r"^<|>$", "", email_message_id)  # Strip angle brackets
 
@@ -295,16 +404,11 @@ class _AttachmentPartitioner:
         """Partition the file in an `oxmsg.attachment.Attachment` into elements."""
         from unstructured.partition.auto import partition
 
-        with tempfile.TemporaryDirectory() as tmp_dir_path:
-            # -- save attachment as file in this temporary directory --
-            detached_file_path = os.path.join(tmp_dir_path, self._attachment_file_name)
-            with open(detached_file_path, "wb") as f:
-                f.write(self._file_bytes)
-
+        with io.BytesIO(self._file_bytes) as file:
             # -- partition the attachment --
             try:
                 elements = partition(
-                    detached_file_path,
+                    file=file,
                     metadata_filename=self._attachment_file_name,
                     metadata_last_modified=self._attachment_last_modified,
                     **self._opts.partitioning_kwargs,
@@ -320,8 +424,10 @@ class _AttachmentPartitioner:
                 return
 
             for e in elements:
-                e.metadata.attached_to_filename = self._opts.metadata_file_path
-                mark_as_attachment_element(e)
+                # Preserve nested attachments' immediate parent, including an unknown name.
+                if not is_attachment_element(e):
+                    e.metadata.attached_to_filename = self._opts.metadata_file_path
+                    mark_as_attachment_element(e)
                 yield e
 
     @cached_property
