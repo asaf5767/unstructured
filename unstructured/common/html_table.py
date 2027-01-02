@@ -14,6 +14,8 @@ from lxml import etree
 from lxml.html import fragment_fromstring
 from typing_extensions import TypeAlias
 
+from unstructured.documents.html_sanitization import sanitize_html_tree
+
 if TYPE_CHECKING:
     from lxml.html import HtmlElement
 
@@ -178,6 +180,9 @@ class HtmlTable:
         if not tables:
             raise ValueError("`html_text` contains no `<table>` element")
         table = tables[0]
+        # -- The source row HTML captured below is re-emitted as the repeated header of every
+        # -- continuation chunk, so the tree is sanitized before anything is captured. --
+        sanitize_html_tree(table)
 
         # -- capture header semantics, source row HTML, and row-group identity before
         # -- compactification strips those details --
@@ -257,7 +262,41 @@ class HtmlTable:
         `<tfoot>` tags. It is made as compact as possible to maximize the semantic content in a
         given space. This is particularly important for chunking.
         """
-        return etree.tostring(self._table, encoding=str)
+        table = self._table
+        keys = self._row_group_keys
+        if any(key is not keys[0] for key in keys) and any(
+            HtmlCell(cell).rowspan is None for cell in table.iterfind("tr/td[@rowspan]")
+        ):
+            # -- Flattening row groups would extend a zero rowspan into the next group.
+            # -- Keep the original rows intact for the splitter. --
+            table = copy.deepcopy(table)
+            rows = table.findall("tr")
+            group_end = len(keys)
+            for i in range(len(keys) - 2, -1, -1):
+                if keys[i] is not keys[i + 1]:
+                    group_end = i + 1
+                if group_end == len(keys):
+                    continue
+                for cell in rows[i].iterfind("td[@rowspan]"):
+                    if HtmlCell(cell).rowspan is not None:
+                        continue
+                    if group_end == i + 1:
+                        del cell.attrib["rowspan"]
+                    else:
+                        cell.set("rowspan", str(group_end - i))
+        return etree.tostring(table, encoding=str)
+
+    @cached_property
+    def caption_html(self) -> str:
+        """Like "<caption>Lab Panel</caption>"; the empty string when the table has no caption."""
+        captions = cast("list[HtmlElement]", self._table.xpath("./caption"))
+        return etree.tostring(captions[0], encoding=str, with_tail=False) if captions else ""
+
+    @cached_property
+    def caption_text(self) -> str:
+        """The normalized text of the table `<caption>`, the empty string when there is none."""
+        captions = cast("list[HtmlElement]", self._table.xpath("./caption"))
+        return normalize_html_cell_text(captions[0]) if captions else ""
 
     def iter_rows(self) -> Iterator[HtmlRow]:
         rows = cast("list[HtmlElement]", self._table.xpath("./tr"))
@@ -273,10 +312,23 @@ class HtmlTable:
 
     @cached_property
     def text(self) -> str:
-        """The clean, concatenated, text for this table."""
-        table_text = " ".join(self._table.itertext())
-        # -- blank cells will introduce extra whitespace, so normalize after accumulating --
-        return " ".join(table_text.split())
+        """The clean text for this table, with rows separated by blank lines."""
+        parts: list[str] = []
+
+        def _collect(element: HtmlElement) -> None:
+            if element.text and (text := " ".join(element.text.split())):
+                parts.append(text)
+            for child in element:
+                if isinstance(child.tag, str):
+                    if child.tag in ("thead", "tbody", "tfoot"):
+                        _collect(child)
+                    elif child_text := " ".join(" ".join(child.itertext()).split()):
+                        parts.append(child_text)
+                if child.tail and (tail := " ".join(child.tail.split())):
+                    parts.append(tail)
+
+        _collect(self._table)
+        return "\n\n".join(parts)
 
 
 class HtmlRow:
@@ -327,11 +379,16 @@ class HtmlRow:
 
         A cell that is empty or contains only whitespace does not generate a string.
         """
-        for td in self._tr:
-            text = normalize_html_cell_text(td)
-            if not text:
-                continue
-            yield text
+        return iter(self._cell_texts)
+
+    @cached_property
+    def _cell_texts(self) -> tuple[str, ...]:
+        """Normalized text of each non-empty cell in this row.
+
+        Computed once because chunking reads a row's cell texts several times: to see whether the
+        row fits, to add it, and to form the chunk text.
+        """
+        return tuple(text for td in self._tr if (text := normalize_html_cell_text(td)))
 
     @cached_property
     def text_len(self) -> int:
