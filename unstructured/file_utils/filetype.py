@@ -67,6 +67,18 @@ except ImportError:
     LIBMAGIC_AVAILABLE = False  # pyright: ignore[reportConstantRedefinition]
 
 
+def normalize_audio_content_type(content_type: str | None) -> str | None:
+    """Strip codec parameters from audio uploads without overriding document detection."""
+    if not content_type:
+        return content_type
+    value = content_type.strip().lower()
+    if not value.startswith("audio/"):
+        return content_type
+    if ";" in value and FileType.from_mime_type(value) is not None:
+        return value
+    return value.partition(";")[0].rstrip()
+
+
 def detect_filetype(
     file_path: str | None = None,
     file: IO[bytes] | tempfile.SpooledTemporaryFile | None = None,
@@ -280,6 +292,12 @@ class _FileTypeDetector:
         # -- otherwise we trust the passed `content_type` as long as `FileType` recognizes it --
         file_type = FileType.from_mime_type(self._ctx.content_type)
 
+        # -- empty recordings have nothing to transcribe, even with an explicit audio type --
+        if file_type and file_type.partitioner_shortname == "audio":
+            with self._ctx.open() as file:
+                if not file.read(1):
+                    return FileType.EMPTY
+
         # -- except "application/octet-stream", which maps to `FileType.UNK`. Servers commonly send
         # -- it for any binary download, so it says nothing about the file-type --
         return None if file_type is FileType.UNK else file_type
@@ -450,9 +468,21 @@ class _FileTypeDetector:
         """Determine file-type from filename extension.
 
         Returns `None` when no filename is available or when the extension does not map to a
-        supported file-type.
+        supported file-type. A ".p7s" file is an email only when it is text. The "smime.p7s" that
+        mail programs attach to a signed email holds just the signature, which is binary.
         """
+        if self._ctx.extension == ".p7s" and _is_der_encoded(self._ctx.file_head):
+            return None
         return FileType.from_extension(self._ctx.extension)
+
+
+def _is_der_encoded(file_head: bytes) -> bool:
+    """True when `file_head` starts like a DER or BER encoded signature, never true for text.
+
+    That is a SEQUENCE tag (0x30) and then the first byte of a length over 127 bytes or of an
+    indefinite one, which has its high bit set.
+    """
+    return file_head[:1] == b"\x30" and file_head[1:2] >= b"\x80"
 
 
 class _FileTypeDetectionContext:
@@ -478,7 +508,7 @@ class _FileTypeDetectionContext:
         self._file_path_arg = file_path
         self._file_arg = file
         self._encoding_arg = encoding
-        self._content_type = content_type
+        self._content_type = normalize_audio_content_type(content_type)
         self._metadata_file_path = metadata_file_path
 
     @classmethod
