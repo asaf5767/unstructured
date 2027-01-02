@@ -119,6 +119,9 @@ def test_clean_ligatures(text, expected):
         ("“A lovely quote!”".encode().decode("latin-1"), "“A lovely quote!”"),
         ("„A lovely quote!‟".encode().decode("latin-1"), "„A lovely quote!‟"),
         ("‚A lovely quote!‛".encode().decode("latin-1"), "‚A lovely quote!‛"),
+        ("• Next item".encode().decode("latin-1"), "• Next item"),
+        ("Costs† and fees‡".encode().decode("latin-1"), "Costs† and fees‡"),
+        ("‹quoted›".encode().decode("latin-1"), "‹quoted›"),
         # The right single quotation mark is also the apostrophe and becomes a straight one
         ("‘Our dog’s bowl.".encode().decode("latin-1"), "‘Our dog's bowl."),
     ],
@@ -179,11 +182,59 @@ def test_remove_sentence_punctuation_excludes(exclude_punctuation, expected):
         ("Risk   factors ", "Risk factors"),
         ("RISK\r\nFACTORS", "RISK FACTORS"),
         ("RISK\rFACTORS", "RISK FACTORS"),
+        ("ITEM\t1.\tBUSINESS", "ITEM 1. BUSINESS"),
+        ("Line\x0bfeed", "Line feed"),
+        ("Page\x0cbreak", "Page break"),
+        ("\u3000Hello\n", "Hello"),
+        ("Hello \u2003", "Hello"),
     ],
 )
 def test_clean_extra_whitespace(text, expected):
     assert core.clean_extra_whitespace(text) == expected
     assert core.clean(text=text, extra_whitespace=True) == expected
+    cleaned, moved = core.clean_extra_whitespace_with_index_run(text)
+    assert cleaned == expected
+    assert len(moved) == len(text)
+    # The index loop returns -1 for a position inside stripped leading whitespace,
+    # so only non-whitespace characters are checked against the cleaned text.
+    for index, char in enumerate(text):
+        if char.isspace() or char == "\xa0":
+            continue
+        adjusted = core.index_adjustment_after_clean_extra_whitespace(index, moved)
+        assert 0 <= adjusted < len(cleaned)
+        assert cleaned[adjusted] == char
+
+
+def test_whitespace_index_adjustment_keeps_a_link_before_a_later_tab_collapse():
+    """A link start is an original index, and a later tab collapse must not move it.
+
+    ``B`` in ``A    B\\t\\tC`` is original index 5 and cleaned index 2.
+    """
+    text = "A    B\t\tC\n"
+    cleaned, moved = core.clean_extra_whitespace_with_index_run(text)
+
+    assert cleaned == "A B C"
+    assert core.index_adjustment_after_clean_extra_whitespace(0, moved) == 0
+    assert cleaned[0] == "A"
+    assert text.index("B") == 5
+    assert core.index_adjustment_after_clean_extra_whitespace(5, moved) == 2
+    assert cleaned[2] == "B"
+    assert core.index_adjustment_after_clean_extra_whitespace(text.index("C"), moved) == 4
+    assert cleaned[4] == "C"
+
+
+def test_whitespace_index_adjustment_maps_text_after_leading_tabs():
+    """Leading tabs are stripped; the following text still maps onto the cleaned string."""
+    text = "\t\tLink\t\tmore"
+    cleaned, moved = core.clean_extra_whitespace_with_index_run(text)
+
+    assert cleaned == "Link more"
+    link_at = text.index("Link")
+    assert core.index_adjustment_after_clean_extra_whitespace(link_at, moved) == 0
+    more_at = text.index("more")
+    assert core.index_adjustment_after_clean_extra_whitespace(more_at, moved) == cleaned.index(
+        "more"
+    )
 
 
 @pytest.mark.parametrize(
@@ -555,6 +606,142 @@ def test_split_off_bullet_lists_keeps_a_long_wrapped_list_item_whole():
     assert core._split_off_bullet_lists(text) == [text]
 
 
+@pytest.mark.parametrize("sep", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "1. Send the signed contract back to the client\n2. Book the meeting room\n",
+            ["1. Send the signed contract back to the client", "2. Book the meeting room"],
+        ),
+        (
+            "1) Send the signed contract back to the client\n2) Book the meeting room\n",
+            ["1) Send the signed contract back to the client", "2) Book the meeting room"],
+        ),
+        # -- a wrapped line stays with its item, also one that starts with a number or a sign --
+        (
+            "1. Send the signed contract\n   back to the client in\n   Berlin\n2. Install\n"
+            "2019 edition of SQL Server\n3. Keep the temperature of the room below\n-5 degrees\n",
+            [
+                "1. Send the signed contract back to the client in Berlin",
+                "2. Install 2019 edition of SQL Server",
+                "3. Keep the temperature of the room below -5 degrees",
+            ],
+        ),
+        # -- prose right after the list, with no blank line, looks like a wrapped line --
+        (
+            "1. Send the signed contract back to the client\n2. Book the meeting room\n"
+            "Thank you for your help.\n\nSee you soon.",
+            [
+                "1. Send the signed contract back to the client",
+                "2. Book the meeting room Thank you for your help.",
+                "See you soon.",
+            ],
+        ),
+        # -- an item can start with a quote or a bracket, or have no letters --
+        (
+            '1. "Seller" means the party that sells the goods\n2. (B) Buyer\n3. 2024\n',
+            ['1. "Seller" means the party that sells the goods', "2. (B) Buyer", "3. 2024"],
+        ),
+        # -- Korean has no uppercase or lowercase, so "pip" later in the item says nothing --
+        (
+            "1. 먼저 Python 설치 파일을 내려받아 실행합니다\n2. 서버에서 pip 명령을 실행합니다\n",
+            ["1. 먼저 Python 설치 파일을 내려받아 실행합니다", "2. 서버에서 pip 명령을 실행합니다"],
+        ),
+        # -- sub-items without a number stay with their item --
+        (
+            "1. Pack these things for the trip:\n   - a tent\n   a) with poles\n2. Leave early\n",
+            ["1. Pack these things for the trip: - a tent a) with poles", "2. Leave early"],
+        ),
+        # -- a bullet glyph inside an item is kept and doesn't split it --
+        (
+            "1. Choose the colors of the new logo\n2. Red • blue\n3. Use 10 N\u00b7m\n"
+            "4. Be *really* sure\n",
+            [
+                "1. Choose the colors of the new logo",
+                "2. Red • blue",
+                "3. Use 10 N\u00b7m",
+                "4. Be *really* sure",
+            ],
+        ),
+        # -- an indented list; the blank line before it is split off with the first indent --
+        (
+            "Steps:\n\n  1. Send the signed contract back to the client\n  2. Book the room\n",
+            ["Steps:", "1. Send the signed contract back to the client", "2. Book the room"],
+        ),
+        # -- numbers past 9, aligned on the left and on the right --
+        *(
+            (
+                "Steps:\n\n"
+                + "".join(
+                    f"{str(n) + '.':{align}3} Do step {n} of this long list\n" for n in range(1, 12)
+                ),
+                ["Steps:", *(f"{n}. Do step {n} of this long list" for n in range(1, 12))],
+            )
+            for align in ("<", ">")
+        ),
+        (
+            "\n1. Send the signed contract back to the client\n2. Book the meeting room\n\nBye",
+            ["1. Send the signed contract back to the client", "2. Book the meeting room", "Bye"],
+        ),
+    ],
+)
+def test_group_broken_paragraphs_splits_a_numbered_list_into_its_items(
+    text: str, expected: list[str], sep: str
+):
+    grouped = core.group_broken_paragraphs(text.replace("\n", sep))
+
+    assert [re.sub(" +", " ", part) for part in grouped.split("\n\n")] == expected
+
+
+@pytest.mark.parametrize("sep", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # -- a sentence that wraps before a number --
+        ["1. The two parties agree on the terms in Article", "2. of the contract."],
+        ['1. "Seller" means the party named in Article', "2. of the contract."],
+        ["1. The two parties agree on the terms in Article", "2. (b) of the contract."],
+        ["1. The company was founded by two people in", "2024. The office is in Rome."],
+        ["1. The price of the ticket went up to", "45. The old one was", "2. Nobody liked it."],
+        ["1. The two parties agree on the terms in Article", "   2. The contract is long."],
+        ["The two parties agree on the terms in Article", "2. The contract is long."],
+        # -- numbers that are not 1, 2, 3 and so on --
+        ["3. Send the signed contract back to the client", "4. Book the meeting room"],
+        ["1. Send the signed contract back to the client", "3. Book the meeting room"],
+        ["1. Send the signed contract back to the client", "1. Book the meeting room"],
+        ["1.1 Send the signed contract back to the client", "1.2 Book the meeting room"],
+        # -- a list inside a list, and two kinds of marks --
+        ["1. Send the contract back", "   1. Sign it on every page", "   2. Scan it", "2. Rest"],
+        ["1. Send the signed contract back to the client", "2) Book the meeting room"],
+        ["1. Send the signed contract back to the client", "2) Book the room", "2. Rest"],
+        ["1. Send the signed contract back to the client", "1) Sign it", "2) Scan it", "2. Rest"],
+        # -- a list that doesn't start its paragraph --
+        ["Please do these three things today:", "1. Send the contract", "2. Book the room"],
+        ["> 1. Send the signed contract back to the client", "> 2. Book the meeting room"],
+        ["1. Send the signed contract back to the client", "and book the meeting room"],
+        # -- more digits than Python converts to an int --
+        ["1. Send the signed contract back to the client", "2" * 5000 + ". Book the room"],
+    ],
+)
+def test_group_broken_paragraphs_joins_lines_that_are_not_clearly_a_numbered_list(
+    lines: list[str], sep: str
+):
+    text = "Intro\n\n" + "\n".join(lines) + "\n\nEnd"
+
+    assert core.group_broken_paragraphs(text.replace("\n", sep)) == (
+        "Intro\n\n" + " ".join(line.strip() for line in lines) + "\n\nEnd"
+    )
+
+
+def test_group_broken_paragraphs_joins_a_numbered_list_with_a_custom_line_split():
+    text = "1. Send the signed contract back to the client\n2. Book the meeting room"
+
+    assert core.group_broken_paragraphs(text, line_split=re.compile(r"\s*\n\s*")) == (
+        "1. Send the signed contract back to the client 2. Book the meeting room"
+    )
+
+
 def test_group_bullet_paragraph_with_e_bullets():
     text = """e The big red fox
 is walking down the lane.
@@ -655,6 +842,79 @@ def test_group_bullet_paragraph_splits_indented_dash_bullets():
 )
 def test_group_broken_paragraphs_does_not_split_on_hyphens(text: str, expected: str):
     assert core.group_broken_paragraphs(text) == expected
+
+
+@pytest.mark.parametrize("sep", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("SELECT * FROM users\n", "SELECT * FROM users"),
+        # -- six words, but fewer than five on each side of the "*" --
+        ("SELECT * FROM users WHERE id\n", "SELECT * FROM users WHERE id"),
+        ("Torque\n\n10 N\u00b7m\n\nEnd", "Torque\n\n10 N\u00b7m\n\nEnd"),
+        ("3 \u2219 4\n\nEnd", "3 \u2219 4\n\nEnd"),
+        # -- no spaces between words, so a sentence of any length counts as short --
+        (
+            "卡尔\u00b7马克思于1818年出生在德国的特里尔城。\n\n完",
+            "卡尔\u00b7马克思于1818年出生在德国的特里尔城。\n\n完",
+        ),
+        # -- several symbols in one line, at its end, and next to each other --
+        ("a*b*c \u00b7 d\n", "a*b*c \u00b7 d"),
+        ("Total *\nTax: 2\n", "Total *\n\nTax: 2"),
+        ("x ** 2\n", "x ** 2"),
+        # -- a form feed after the symbol ends its line, as it does on a page of plain text --
+        ("Total *\fTax: 2\n", "Total *\n\n\fTax: 2"),
+        # -- the lines around a symbol stay separate --
+        ("Price: 5 * 3 = 15\nTax: 2\n", "Price: 5 * 3 = 15\n\nTax: 2"),
+        # -- an unambiguous bullet still splits the line, and only there --
+        ("List: • 2 * 3 • eggs\n", "List: \n\n•\n\n 2 * 3 \n\n•\n\n eggs"),
+    ],
+)
+def test_group_broken_paragraphs_keeps_a_symbol_inside_a_short_line(
+    text: str, expected: str, sep: str
+):
+    assert core.group_broken_paragraphs(text.replace("\n", sep)).rstrip() == expected
+
+
+def _text_of_lines(text: str) -> list[str]:
+    return [line.strip() for line in core.group_broken_paragraphs(text).split("\n\n")]
+
+
+@pytest.mark.parametrize("glyph", ["*", "\u00b7", "\u2219"])
+@pytest.mark.parametrize("sep", ["\n", "\r\n"])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Steps:\n* first\n* second\n", ["Steps:", "*", "first", "*", "second"]),
+        ("Steps:\n  * first\n\t* second\n", ["Steps:", "*", "first", "*", "second"]),
+        ("Document title\f* first\n", ["Document title", "*", "first"]),
+        # -- a line of symbols only, or one that starts with a run of them --
+        ("Intro\n* * *\nMore text\n", ["Intro", "*", "*", "*", "More text"]),
+        ("Intro\n***\nMore text\n", ["Intro\n**", "*", "More text"]),
+        ("Intro\n** x\nMore\n", ["Intro\n*", "*", "x", "More"]),
+        # -- after another bullet, a symbol starts the item --
+        ("Intro\n- * first\n", ["Intro", "-", "*", "first"]),
+        ("List: • * first\n", ["List:", "•", "*", "first"]),
+        ("List: •* first\n", ["List: •", "*", "first"]),
+        ("List: • milk • eggs\n", ["List:", "•", "milk", "•", "eggs"]),
+    ],
+)
+def test_group_broken_paragraphs_still_splits_at_a_symbol_that_starts_a_line(
+    text: str, expected: list[str], sep: str, glyph: str
+):
+    text = text.replace("*", glyph).replace("\n", sep)
+
+    assert [line.replace(sep, "\n") for line in _text_of_lines(text)] == [
+        line.replace("*", glyph) for line in expected
+    ]
+
+
+def test_group_broken_paragraphs_keeps_the_symbols_a_custom_line_split_cuts_at():
+    line_split = re.compile(r"(\*|\s*\n\s*)")
+
+    assert core.group_broken_paragraphs("w*h\nEnd\n", line_split=line_split) == (
+        "w\n\n*\n\nh\n\nEnd"
+    )
 
 
 def test_group_broken_paragraphs_still_splits_short_unrelated_lines():
