@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import codecs
+import io
 import json
 
 import pytest
@@ -11,8 +13,51 @@ from unstructured.partition.common.json_partitioning import (
     is_element_shaped_dict,
     loads_strict_json,
     pretty_json_text,
+    read_json_text,
 )
 from unstructured.partition.json import partition_json
+from unstructured.partition.ndjson import partition_ndjson
+
+
+def test_partition_json_reads_a_utf8_bom_with_an_explicit_encoding(tmp_path):
+    path = tmp_path / "records.json"
+    path.write_bytes('{"name":"a\ufeffb"}'.encode("utf-8-sig"))
+
+    (element,) = partition_json(filename=str(path), encoding="utf-8")
+
+    assert json.loads(element.text) == {"name": "a\ufeffb"}
+
+
+def test_partition_ndjson_reads_a_utf8_bom_with_an_encoding_alias():
+    stream = io.BytesIO(codecs.BOM_UTF8 + b'{"id":1}\n{"id":2}\n')
+
+    elements = partition_ndjson(file=stream, encoding="UTF_8")
+
+    assert [json.loads(e.text) for e in elements] == [{"id": 1}, {"id": 2}]
+
+
+@pytest.mark.parametrize("encoding", ["utf8", "utf-8-sig"])
+def test_read_json_text_drops_only_one_utf8_bom(encoding):
+    stream = io.BytesIO(codecs.BOM_UTF8 * 2 + b"{}")
+
+    assert read_json_text(file=stream, encoding=encoding) == "\ufeff{}"
+
+
+def test_read_json_text_leaves_the_bom_to_other_codecs():
+    stream = io.BytesIO("\ufeff{}".encode("utf-16-le"))
+
+    assert read_json_text(file=stream, encoding="utf-16-le") == "\ufeff{}"
+
+
+def test_read_json_text_keeps_the_original_byte_offset_on_invalid_utf8():
+    data = codecs.BOM_UTF8 + b'{"name":"\xff"}'
+
+    with pytest.raises(UnicodeDecodeError) as exc:
+        read_json_text(file=io.BytesIO(data), encoding="utf-8")
+
+    assert exc.value.object == data
+    assert exc.value.start == data.index(b"\xff")
+
 
 # ================================================================================================
 # Describe `is_element_shaped_dict()`
@@ -99,6 +144,12 @@ def it_rejects_non_standard_json_constants(payload: str):
     # -- json.loads accepts these by default; loads_strict_json must reject them as malformed --
     with pytest.raises(json.JSONDecodeError):
         loads_strict_json(payload)
+
+
+@pytest.mark.parametrize("control_type", [None, "checkbox", "radio", "switch", False, []])
+def test_checkbox_shape_checks_control_type(control_type):
+    row = {"type": "CheckBox", "checked": True, "control_type": control_type}
+    assert is_element_shaped_dict(row) is (control_type in (None, "checkbox", "radio"))
 
 
 # ================================================================================================

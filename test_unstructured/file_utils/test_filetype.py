@@ -159,6 +159,19 @@ def test_it_detects_correct_file_type_from_file_no_name_with_correct_asserted_co
     assert file_type is expected_value
 
 
+def test_it_recognizes_an_asserted_audio_type_with_parameters():
+    """An upload can declare its type even when there is no extension or useful signature."""
+    file = io.BytesIO(bytes(44))
+    assert detect_filetype(file=file, content_type='Audio/WebM; codecs="opus"') is FileType.WEBM
+
+
+def test_it_preserves_an_explicitly_registered_parameterized_type():
+    """A custom format registered with its parameters still takes precedence."""
+    mime = "audio/example;version=2"
+    custom = create_file_type("EXAMPLE_V2", canonical_mime_type=mime)
+    assert detect_filetype(file=io.BytesIO(bytes(44)), content_type=mime) is custom
+
+
 def test_long_first_ndjson_record_matches_stream_and_path(tmp_path: Path):
     payload = (json.dumps({"text": "x" * 9000}) + '\n{"text": "second"}\n').encode()
     path = tmp_path / "unknown"
@@ -455,6 +468,27 @@ def test_it_falls_back_to_extension_strategy_when_prior_strategies_fail(
 
     ctx_mime_type_.assert_called_with()
     assert file_type is expected_value
+
+
+@pytest.mark.parametrize(
+    "length",
+    [
+        pytest.param(b"\x82\x05\xe9", id="definite"),
+        pytest.param(b"\x80", id="indefinite"),
+    ],
+)
+@pytest.mark.parametrize("mime_type", ["application/octet-stream", None])
+def test_a_p7s_file_is_an_email_only_when_it_is_text(
+    mime_type: str | None, length: bytes, ctx_mime_type_: Mock
+):
+    ctx_mime_type_.return_value = mime_type
+    # -- the start of a signature: a SEQUENCE with the object identifier of "signed data" --
+    signature = b"\x30" + length + bytes.fromhex("06092a864886f70d010702a0")
+
+    assert (
+        detect_filetype(file=io.BytesIO(signature), metadata_file_path="smime.p7s") is FileType.UNK
+    )
+    assert detect_filetype(example_doc_path("eml/signed-doc.p7s")) is FileType.EML
 
 
 # ================================================================================================
